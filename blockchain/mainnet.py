@@ -1,101 +1,169 @@
 import logging
-import time
 import threading
-import pickle
+import time
 
-from typing import List, Set, Optional
+from typing import Dict, List, Optional, Tuple
 from copy import deepcopy
 
 from blockchain.transaction import Transaction
+from blockchain.block import Block
 from blockchain.peer import BlockchainPeer
 
 
-# Configure the logging system
-logging.basicConfig(
-    filename='blockchain.log',
-    level=logging.INFO,
-    format='%(asctime)s | %(name)s | %(levelname)s | %(message)s'
-)
 logger = logging.getLogger('blockchain')
 
 
+class MiningRound:
+    """
+    Everything that happened during one call of `BlockchainMainnet.run_mining`.
+    """
+    def __init__(self):
+        self.winner: Optional[BlockchainPeer] = None
+        self.block: Optional[Block] = None
+        self.elapsed: float = 0.0
+        self.attempts: Dict[str, int] = {}  # peer name -> hashes tried
+        self.orphaned: List[str] = []       # peers that found a block too late
+        self.accepted: Dict[str, Optional[str]] = {}  # peer name -> None or rejection reason
+        self.replaced: List[str] = []       # peers that switched to a longer chain
+
+    def __repr__(self):
+        winner = self.winner.peer_name if self.winner else None
+        return (f"MiningRound(winner={winner}, elapsed={self.elapsed:.2f}s, "
+                f"attempts={self.attempts}, orphaned={self.orphaned}, replaced={self.replaced})")
+
+
 class BlockchainMainnet:
+    """
+    Simulates the network that connects the peers: gossips transactions,
+    runs the mining race, announces the winning block and resolves consensus.
+    """
 
     def __init__(self, peers: List[BlockchainPeer]):
-        self.peers: List[BlockchainPeer] = peers
-        self.blockchain: BlockchainPeer = peers[0]
-        self.blockchain._announce()
-        self.the_longest_chain: Optional[BlockchainPeer] = None
+        self.peers: List[BlockchainPeer] = list(peers)
 
-    # Function to query unconfirmed transactions
-    def get_pending_txs(self) -> List[str]:
-        mempool: Set[Transaction] = []
+    # ----------------------------------------------------------- transactions
+
+    def add_new_transaction(self, transaction: Transaction) -> Dict[str, bool]:
+        """
+        Gossip the transaction to every peer. Each peer validates it on its own.
+
+        Returns:
+            Dict[str, bool]: peer name -> whether the peer accepted it
+        """
+        return {peer.peer_name: peer.add_new_transaction(transaction) for peer in self.peers}
+
+    def get_pending_txs(self) -> List[Transaction]:
+        """
+        Union of all mempools, without duplicates.
+        """
+        mempool: Dict[str, Transaction] = {}
         for peer in self.peers:
-            mempool.extend(peer.unconfirmed_transactions)
-        return [tr.to_json() for tr in mempool]
+            for tx in peer.unconfirmed_transactions:
+                mempool.setdefault(tx.tx_hash, tx)
+        return list(mempool.values())
 
-    def consensus(self):
-        """
-        Our naive consnsus algorithm. If a longer valid chain is
-        found, our chain is replaced with it.
-        """
-        logging.info(f"Mainnet | Consensus started")
-        longest_blockchain = self.the_longest_chain
+    # ----------------------------------------------------------------- mining
 
-        if not BlockchainPeer.check_chain_validity(longest_blockchain.chain):
-            logging.error(f"Mainnet | Invalid longest chain {self.the_longest_chain.peer_name}")
-            return
-        else:
-            self.blockchain = longest_blockchain
-            logging.info(f"Mainnet | Consensus done with new chain {self.blockchain.peer_name} | Announcing new block {self.blockchain.last_block}")
+    def run_mining(self) -> MiningRound:
+        """
+        Run one mining race. Every peer mines its own candidate block in a
+        thread. The first peer to find a valid proof sets the stop event, the
+        others abandon their work and keep their transactions in the mempool.
+        The winning block is announced to the network and every peer verifies
+        it before appending it to its chain.
 
-    def __sync_peers(self):
+        Returns:
+            MiningRound: what happened during the race
         """
-        A function to announce to the network once a block has been mined.
-        Other blocks can simply verify the proof of work and add it to their
-        respective chains.
-        """
-        for peer in self.peers:
-            peer.chain = deepcopy(self.blockchain.chain)
-        self.the_longest_chain = None
+        result = MiningRound()
+        stop = threading.Event()
+        lock = threading.Lock()
+        found: List[Tuple[BlockchainPeer, Block]] = []  # in the order of finding
 
-    def run_mining(self):
-        """
-        A function to simulate mining of new block by adding
-        it to the blockchain and announcing to the network.
-        Announcing to the network is done by consensus - the first peer
-        that finishes mining will announce the new block to the network and all other sync with it.
-        """
-        tasks = []
-        for peer in set(self.peers):
-            tasks.append(threading.Thread(target=peer.mine, daemon=True, args=()))
+        def worker(peer: BlockchainPeer):
+            block = peer.mine(stop)
+            if block is not None:
+                with lock:
+                    found.append((peer, block))
+                    stop.set()
 
-        for task in set(tasks):
+        started = time.perf_counter()
+        tasks = [threading.Thread(target=worker, args=(peer,), daemon=True) for peer in self.peers]
+        for task in tasks:
             task.start()
-
-        while True and self.the_longest_chain is None:
-            for task in set(tasks):
-                if not task.is_alive(): # the first peer that finishes mining will announce the new block to the network
-                    time.sleep(1)       # wait for the file to be written (announced)
-                    with open('the_longest_chain.pickle', 'rb+') as storage:
-                       new_peer = pickle.load(storage)
-                       self.the_longest_chain = self.__find_peer_by_name(new_peer)
-                    break
-
         for task in tasks:
             task.join()
+        result.elapsed = time.perf_counter() - started
+        result.attempts = {peer.peer_name: peer.mining_attempts for peer in self.peers}
 
-        self.consensus()
-        self.__sync_peers()
+        if not found:
+            logger.info("Mainnet | Nobody mined a block")
+            return result
 
-    def __find_peer_by_name(self, peer_name: str) -> BlockchainPeer:
+        result.winner, result.block = found[0]
+        result.orphaned = [peer.peer_name for peer, _ in found[1:]]
+        logger.info(f"Mainnet | {result.winner.peer_name} won the race in {result.elapsed:.2f}s"
+                    + (f", orphaned blocks from {result.orphaned}" if result.orphaned else ""))
+
+        result.accepted = self.announce(result.block)
+        result.replaced = self.consensus()
+        return result
+
+    def announce(self, block: Block) -> Dict[str, Optional[str]]:
+        """
+        Send the block to every peer. Each peer gets its own copy and
+        verifies the proof of work before appending it to its chain.
+
+        Returns:
+            Dict[str, Optional[str]]: peer name -> None if accepted, otherwise the reason
+        """
+        logger.info(f"Mainnet | Announcing block {block.index} {block.hash} by {block.author}")
+        return {peer.peer_name: peer.receive_block(deepcopy(block)) for peer in self.peers}
+
+    def consensus(self) -> List[str]:
+        """
+        Longest chain rule. Peers whose chain is shorter than the longest
+        valid chain in the network, or whose chain is invalid, switch to it.
+
+        Returns:
+            List[str]: names of the peers that replaced their chain
+        """
+        logger.info("Mainnet | Consensus started")
+        best = self.longest_chain_peer()
+        if best is None:
+            logger.error("Mainnet | No valid chain in the network")
+            return []
+
+        replaced = []
         for peer in self.peers:
-            if peer.peer_name == peer_name:
-                return peer
-        raise Exception(f"Peer {peer_name} not found")
+            if peer is best:
+                continue
+            if peer.replace_chain(best.chain):
+                replaced.append(peer.peer_name)
+        logger.info(f"Mainnet | Consensus done, longest chain by {best.peer_name}, replaced {replaced}")
+        return replaced
 
-    def get_chain(self):
-        chain = self.blockchain._get_chain()
-        chain.update({'current_mainnet_peer_name': self.blockchain.peer_name})
+    def longest_chain_peer(self) -> Optional[BlockchainPeer]:
+        """
+        The peer holding the longest valid chain, None if every chain is broken.
+        """
+        best: Optional[BlockchainPeer] = None
+        for peer in self.peers:
+            if not BlockchainPeer.check_chain_validity(peer.chain):
+                continue
+            if best is None or len(peer.chain) > len(best.chain):
+                best = peer
+        return best
+
+    def get_chain(self) -> Dict:
+        """
+        The longest valid chain in the network and who holds it.
+        """
+        best = self.longest_chain_peer()
+        if best is None:
+            return {'length': 0, 'chain': [], 'current_mainnet_peer_name': None,
+                    'peers': [peer.peer_name for peer in self.peers]}
+        chain = best.get_chain()
+        chain.update({'current_mainnet_peer_name': best.peer_name})
         chain.update({'peers': [peer.peer_name for peer in self.peers]})
         return chain
